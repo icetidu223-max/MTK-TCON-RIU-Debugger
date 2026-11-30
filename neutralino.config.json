@@ -1,0 +1,51 @@
+{
+  "$schema": "https://raw.githubusercontent.com/neutralinojs/neutralinojs/main/schemas/neutralino.config.schema.json",
+  "applicationId": "com.tcon.riu.debugger",
+  "version": "0.1.0",
+  "defaultMode": "window",
+  "port": 0,
+  "documentRoot": "/web-dist/",
+  "url": "/",
+  "enableServer": true,
+  "enableNativeAPI": true,
+  "tokenSecurity": "none",
+  "logging": {
+    "enabled": false,
+    "writeToLogFile": false
+  },
+  "nativeAllowList": [
+    "app.*",
+    "os.spawnProcess",
+    "os.updateSpawnedProcess",
+    "os.getPath",
+    "os.getEnv",
+    "filesystem.writeBinaryFile",
+    "filesystem.createDirectory",
+    "filesystem.getStats"
+  ],
+  "modes": {
+    "window": {
+      "title": "TCON RIU Debugger",
+      "width": 1560,
+      "height": 960,
+      "minWidth": 1180,
+      "minHeight": 700,
+      "center": true,
+      "fullScreen": false,
+      "alwaysOnTop": false,
+      "enableInspector": false,
+      "borderless": false,
+      "maximize": false,
+      "hidden": false,
+      "resizable": true,
+      "exitProcessOnClose": true
+    }
+  },
+  "cli": {
+    "binaryName": "TCON-RIU-Debugger",
+    "resourcesPath": "/web-dist/",
+    "extensionsPath": "/extensions/",
+    "binaryVersion": "6.7.0",
+    "clientVersion": "6.7.0"
+  }
+}

@@ -1,0 +1,16 @@
+node_modules/
+web-dist/
+dist/
+bin/
+.tmp/
+public/native/serial-bridge.exe
+*.md
+*.docx
+*.doc
+*.xls
+*.xlsx
+*.xlsm
+*.pdf
+*.log
+.DS_Store
+Thumbs.db

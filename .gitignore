@@ -4,7 +4,7 @@ dist/
 bin/
 .tmp/
 public/native/serial-bridge.exe
-*.md
+/*.md
 *.docx
 *.doc
 *.xls

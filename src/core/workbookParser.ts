@@ -22,6 +22,7 @@ import type {
   RegisterItem,
   RegisterSheet,
   RiuBankMode,
+  RiuProtocolMode,
   UiControlKind,
   WorkbookMeta,
 } from './types';
@@ -39,12 +40,54 @@ export type ParseWorkbookOptions = {
   prefixRules?: BankPrefixRule[];
   bankOverrides?: Record<string, number>;
   bankModeOverride?: RiuBankMode;
+  protocolOverride?: RiuProtocolMode;
 };
+
+/**
+ * Detect whether a workbook belongs to MT9219 (MT5873, Linux 5.x GKI):
+ * - Explicit chipFamily / projectName / fileName matching 9219, 5873, or merak
+ * - Or unified 0x24xx/0xA3xx bank map that includes MT9219-specific BK1730 (0x1730)
+ */
+export function isMt9219Workbook(
+  meta: WorkbookMeta,
+  rawBankEntries: Array<{ name: string; bank16: number }>,
+  fileName = '',
+): boolean {
+  const hintText = `${fileName} ${meta.chipFamily} ${meta.projectName ?? ''}`;
+  if (/9219|5873|merak/i.test(hintText)) {
+    return true;
+  }
+  const bankSet = new Set(rawBankEntries.map((b) => b.bank16));
+  const hasUnifiedTcon =
+    bankSet.has(0x2446) ||
+    bankSet.has(0x2423) ||
+    bankSet.has(0x2430) ||
+    rawBankEntries.some((b) => b.bank16 >= 0xa000 && b.bank16 <= 0xafff);
+  if (hasUnifiedTcon && bankSet.has(0x1730)) {
+    return true;
+  }
+  return false;
+}
+
+export function detectRiuProtocolMode(
+  meta: WorkbookMeta,
+  rawBankEntries: Array<{ name: string; bank16: number }>,
+  fileName = '',
+): RiuProtocolMode {
+  return isMt9219Workbook(meta, rawBankEntries, fileName)
+    ? 'mt9219-sysfs-devmem'
+    : 'utopia-riuinfo';
+}
 
 export function detectRiuBankMode(
   meta: WorkbookMeta,
   rawBankEntries: Array<{ name: string; bank16: number }>,
+  fileName = '',
 ): RiuBankMode {
+  // MT9219 (MT5873) uses raw 16-bit bank IDs in panel_reg_dump (0x2423, 0x2446, 0xA3A0, 0x1730)
+  if (isMt9219Workbook(meta, rawBankEntries, fileName)) {
+    return '16bit';
+  }
   const bankSet = new Set(rawBankEntries.map((b) => b.bank16));
   const nameSet = new Set(rawBankEntries.map((b) => b.name.toUpperCase()));
   // MT9603 / MT9016 / MT9633 indicators (20-bit RIU bank prefix: 0x1xxxx / 0x3xxxx)
@@ -57,7 +100,7 @@ export function detectRiuBankMode(
   ) {
     return '20bit';
   }
-  // MT9216 / MT9011 / MT9219 indicators (16-bit raw RIU bank IDs: 0x1031, 0x111E, 0x3038/39/3A)
+  // MT9216 / MT9011 indicators (16-bit raw RIU bank IDs: 0x1031, 0x111E, 0x3038/39/3A)
   if (
     bankSet.has(0x111e) ||
     bankSet.has(0x1031) ||
@@ -65,7 +108,7 @@ export function detectRiuBankMode(
     bankSet.has(0x3039) ||
     nameSet.has('MODA') ||
     meta.deviceIdNo.toLowerCase() === '0xfb' ||
-    /9216|9011|9219/i.test(meta.chipFamily)
+    /9216|9011/i.test(meta.chipFamily)
   ) {
     return '16bit';
   }
@@ -99,11 +142,13 @@ export function parseTconWorkbookBuffer(
   });
   decodeWorkbookGraffito(rawWorkbook);
 
-  const { meta, riuBankMode, banks, bankMap, activeValueCols } = parseMainAndVersion(
+  const { meta, riuBankMode, riuProtocol, banks, bankMap, activeValueCols } = parseMainAndVersion(
     rawWorkbook,
+    fileName,
     prefixRules,
     bankOverrides,
     options.bankModeOverride,
+    options.protocolOverride,
   );
 
   const sheets: RegisterSheet[] = [];
@@ -141,6 +186,7 @@ export function parseTconWorkbookBuffer(
     wasEncrypted: dec.wasEncrypted,
     rawWorkbook,
     riuBankMode,
+    riuProtocol,
     meta,
     banks,
     bankMap,
@@ -232,12 +278,15 @@ export function reapplyBankPrefixRules(
 
 function parseMainAndVersion(
   wb: XLSX.WorkBook,
+  fileName: string,
   prefixRules: BankPrefixRule[],
   bankOverrides: Record<string, number>,
   bankModeOverride?: RiuBankMode,
+  protocolOverride?: RiuProtocolMode,
 ): {
   meta: WorkbookMeta;
   riuBankMode: RiuBankMode;
+  riuProtocol: RiuProtocolMode;
   banks: BankEntry[];
   bankMap: Map<string, BankEntry>;
   activeValueCols: Map<string, string>;
@@ -245,6 +294,7 @@ function parseMainAndVersion(
   const meta: WorkbookMeta = {
     formatVersion: '',
     toolVersion: '',
+    projectName: '',
     chipFamily: '',
     panelInterface: '',
     deviceIdAddr: '',
@@ -267,6 +317,7 @@ function parseMainAndVersion(
 
       if (lower0 === 'format version') meta.formatVersion = col1;
       else if (lower0 === 'tool version') meta.toolVersion = col1;
+      else if (lower0 === 'project name') meta.projectName = col1;
       else if (lower0 === 'chip family') meta.chipFamily = col1;
       else if (lower0 === 'chip device id address') meta.deviceIdAddr = col1;
       else if (lower0 === 'chip device id no.') meta.deviceIdNo = col1;
@@ -321,7 +372,8 @@ function parseMainAndVersion(
     }
   }
 
-  const riuBankMode = bankModeOverride ?? detectRiuBankMode(meta, rawBankRows);
+  const riuProtocol = protocolOverride ?? detectRiuProtocolMode(meta, rawBankRows, fileName);
+  const riuBankMode = bankModeOverride ?? detectRiuBankMode(meta, rawBankRows, fileName);
   const banks: BankEntry[] = [];
   const bankMap = new Map<string, BankEntry>();
   for (const row of rawBankRows) {
@@ -342,7 +394,7 @@ function parseMainAndVersion(
     bankMap.set(formatHex(row.bank16, 4).toUpperCase(), entry);
   }
 
-  return { meta, riuBankMode, banks, bankMap, activeValueCols };
+  return { meta, riuBankMode, riuProtocol, banks, bankMap, activeValueCols };
 }
 
 function parseRegisterSheet(

@@ -187,11 +187,17 @@ export function createParamRowElement(
   const actions = document.createElement('div');
   actions.className = 'rowActions';
 
+  const isMt9219 = st.riuProtocol === 'mt9219-sysfs-devmem';
+  const mtBackendLabel =
+    st.mt9219Config.writeBackend === 'clkdbg' ? 'MT9219 /proc/clkdbg' : 'MT9219 devmem';
+
   const btnRead = document.createElement('button');
   btnRead.type = 'button';
   btnRead.className = 'miniBtn';
   btnRead.textContent = 'R';
-  btnRead.title = 'Read live hardware value via WordR';
+  btnRead.title = isMt9219
+    ? `Read live hardware value via ${mtBackendLabel} (or panel_reg_dump fallback)`
+    : 'Read live hardware value via WordR';
   btnRead.disabled = !st.connected || !item.addressable;
   btnRead.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -203,7 +209,9 @@ export function createParamRowElement(
   btnWrite.type = 'button';
   btnWrite.className = 'miniBtn miniBtnAccent';
   btnWrite.textContent = 'W';
-  btnWrite.title = 'Write value to hardware via WordW (with GPO auto-latch)';
+  btnWrite.title = isMt9219
+    ? `Write value to hardware via ${mtBackendLabel} (with GPO auto-latch)`
+    : 'Write value to hardware via WordW (with GPO auto-latch)';
   btnWrite.disabled = !st.connected || !item.addressable || item.currentValue === null;
   btnWrite.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -215,14 +223,20 @@ export function createParamRowElement(
   btnCopy.type = 'button';
   btnCopy.className = 'miniBtn';
   btnCopy.textContent = '⌘';
-  btnCopy.title = 'Copy riuinfo command(s) for this register';
+  btnCopy.title = isMt9219
+    ? `Copy ${mtBackendLabel} command(s) for this register`
+    : 'Copy riuinfo command(s) for this register';
   btnCopy.disabled = !item.addressable || item.currentValue === null;
   btnCopy.addEventListener('click', (e) => {
     e.stopPropagation();
     const cmds = store.resolveCommandsForItem(item, item.currentValue ?? 0);
-    const text = cmds.map((c) => formatRiuWriteCommand(c)).join('\n');
+    const fmtOpts = store.getRiuFormatOptions();
+    const text = cmds.map((c) => formatRiuWriteCommand(c, fmtOpts)).join('\n');
     void copyToClipboard(text).then(() => {
-      store.showToast('ok', `Copied ${cmds.length} riuinfo command(s) for ${item.name}`);
+      store.showToast(
+        'ok',
+        `Copied ${cmds.length} ${isMt9219 ? mtBackendLabel : 'riuinfo'} command(s) for ${item.name}`,
+      );
     });
   });
   actions.appendChild(btnCopy);

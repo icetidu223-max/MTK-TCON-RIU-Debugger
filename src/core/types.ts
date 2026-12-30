@@ -11,6 +11,29 @@ export type PatchItem = {
 
 export type RiuBankMode = '20bit' | '16bit';
 
+export type RiuProtocolMode = 'utopia-riuinfo' | 'mt9219-sysfs-devmem';
+
+export type Mt9219WriteBackend = 'clkdbg' | 'devmem';
+
+export type DevmemWidthMode = 'bytes' | 'bits';
+
+export type Mt9219RiuConfig = {
+  /** Linux 5.x GKI mediatek-drm-tv-kms sysfs debug root */
+  sysfsDbgDir: string;
+  /** SoC RIU physical base address (MT9219 / MT5873 DTB: 0x1C000000) */
+  riuPhysBase: number;
+  /** Register write & single-word read backend on MT9219: kernel /proc/clkdbg (clk_dbg.ko, default) or /dev/mem */
+  writeBackend: Mt9219WriteBackend;
+  /** Kernel procfs node provided by clk_dbg.ko (default: '/proc/clkdbg') */
+  clkdbgProcPath: string;
+  /** Kernel module path auto-loaded if /proc/clkdbg is absent (default: '/vendor/lib/modules/clk_dbg.ko') */
+  clkdbgModulePath: string;
+  /** devmem command path (e.g. 'devmem', '/vendor/bin/devmem', or 'busybox devmem') */
+  devmemBin: string;
+  /** Toybox /vendor/bin/devmem takes bytes ('4'); BusyBox devmem takes bits ('32') */
+  devmemWidthMode: DevmemWidthMode;
+};
+
 export type BankPrefixRule = {
   id: string;
   label: string;
@@ -129,6 +152,7 @@ export type RegisterSheet = {
 export type WorkbookMeta = {
   formatVersion: string;
   toolVersion: string;
+  projectName?: string;
   chipFamily: string;
   panelInterface: string;
   deviceIdAddr: string;
@@ -142,6 +166,7 @@ export type ParsedTconWorkbook = {
   wasEncrypted: boolean;
   rawWorkbook: XLSX.WorkBook | null;
   riuBankMode: RiuBankMode;
+  riuProtocol: RiuProtocolMode;
   meta: WorkbookMeta;
   banks: BankEntry[];
   bankMap: Map<string, BankEntry>;

@@ -1,4 +1,4 @@
-import { formatHex, formatRiuBankHex } from '../core/riuCodec';
+import { computeMt9219PhysAddr, formatHex, formatRiuBankHex } from '../core/riuCodec';
 import type { DebuggerStore } from '../state/store';
 
 export function renderBankHexView(
@@ -8,12 +8,16 @@ export function renderBankHexView(
   const st = store.getState();
   const wb = st.workbook;
   const dumps = store.session.getBankDumps();
+  const isMt9219 = st.riuProtocol === 'mt9219-sysfs-devmem';
 
   const selectedBank20 = st.rawBank20;
   const words = dumps.get(selectedBank20) ?? null;
   const selOff = st.rawWordOffset & 0x7f;
   const curWord = words ? words[selOff] : null;
   const bankEntry = wb.banks.find((b) => b.riuBank20 === selectedBank20);
+  const physAddrHex = isMt9219
+    ? formatHex(computeMt9219PhysAddr(selectedBank20, selOff, st.mt9219Config.riuPhysBase), 8)
+    : '';
 
   // Find any Excel registers mapped to the currently selected (bank20, offset)
   const mappedRegs: string[] = [];
@@ -35,7 +39,7 @@ export function renderBankHexView(
           <span>All Banks (${wb.banks.length})</span>
         </div>
         <div class="bankCustomRow">
-          <input type="text" id="rawBankCustomInput" class="modalCodeInput" value="${formatRiuBankHex(selectedBank20)}" placeholder="0x12446 / 0x111E" title="Enter any RIU bank address (5-digit hex for MT9603, 4-digit hex for MT9216)" />
+          <input type="text" id="rawBankCustomInput" class="modalCodeInput" value="${formatRiuBankHex(selectedBank20)}" placeholder="${isMt9219 ? '0x2446 / 0xA3A0' : '0x12446 / 0x111E'}" title="Enter any RIU bank address (5-digit hex for MT9603, 4-digit hex for MT9219/MT9216)" />
           <button type="button" class="btn btnTiny btnPrimary" id="btnRawBankGo">Go</button>
         </div>
         <div class="bankList" id="rawBankList"></div>
@@ -49,7 +53,7 @@ export function renderBankHexView(
           </div>
           <div class="paramHeaderRight">
             <button type="button" class="btn btnPrimary btnTiny" id="btnRawDumpBank" ${st.connected ? '' : 'disabled'}>Dump Bank</button>
-            <button type="button" class="btn btnTiny" id="btnRawWordRead" ${st.connected ? '' : 'disabled'}>WordR 0x${selOff.toString(16).padStart(2, '0').toUpperCase()}</button>
+            <button type="button" class="btn btnTiny" id="btnRawWordRead" ${st.connected ? '' : 'disabled'}>${isMt9219 ? `${st.mt9219Config.writeBackend} R` : 'WordR'} 0x${selOff.toString(16).padStart(2, '0').toUpperCase()}</button>
           </div>
         </div>
 
@@ -69,13 +73,13 @@ export function renderBankHexView(
         <div class="wordBitEditor">
           <div class="wordEditorTop">
             <div class="wordEditorTitle">
-              <code>${formatRiuBankHex(selectedBank20)}[${formatHex(selOff, 2)}]</code>
+              <code>${formatRiuBankHex(selectedBank20)}[${formatHex(selOff, 2)}]${isMt9219 ? ` · Phys ${physAddrHex}` : ''}</code>
               <span class="wordCurrentVal">${curWord !== null ? `Current: ${formatHex(curWord, 4)} (DEC ${curWord})` : 'Not read yet (write directly or click Dump Bank)'}</span>
             </div>
             <div class="wordEditorInputs">
               <label>Value <input type="text" id="rawEditVal" class="modalCodeInput" value="${curWord !== null ? formatHex(curWord, 4) : '0x0000'}" /></label>
               <label>Mask <input type="text" id="rawEditMask" class="modalCodeInput" value="0xFFFF" /></label>
-              <button type="button" class="btn btnAccent btnTiny" id="btnRawWordWrite" ${st.connected ? '' : 'disabled'}>WordW Write</button>
+              <button type="button" class="btn btnAccent btnTiny" id="btnRawWordWrite" ${st.connected ? '' : 'disabled'}>${isMt9219 ? `${st.mt9219Config.writeBackend} Write` : 'WordW Write'}</button>
             </div>
           </div>
 

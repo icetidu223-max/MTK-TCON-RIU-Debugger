@@ -1,6 +1,8 @@
 # MT9603 / MT9016 / MT9633 & MT9219 — Clock Tree, LPLL SSC, PWM & Pinmux
 
-Controls pixel-clock synthesis (`LPLL 0x12430`, including MT9219 fine-phase/skew-clock extensions), 2K/4K clock-domain gating (`DISP_MISC 0x12421`, `BK1030..BK103C`), display-locked PWM (`0x1243B`), and top-level `PAD_TCON` pinmux (`TOP 0x11720`).
+Controls pixel-clock synthesis (`LPLL 0x12430` / MT9219 `0x2430`, including MT9219 fine-phase/skew-clock extensions), 2K/4K clock-domain gating (`DISP_MISC 0x12421`, `BK1030..BK103C`), display-locked PWM (`0x1243B`), and top-level `PAD_TCON` pinmux (`TOP 0x11720`, MT9219 `BK1730 0x1730`).
+
+> **MT9219 (`mt5873`) Note**: Linux 5.x GKI MT9219 uses raw 16-bit bank IDs (`bank20 & 0xFFFF`, e.g., `0x2430`) via `/sys/devices/platform/mediatek-drm-tv-kms/mtk_dbg/panel_reg_dump` for bank dumps and `/vendor/bin/devmem` at `0x1C000000 + (bank16 << 9) + (offset << 2)` for register R/W. See [01-riuinfo-protocol-and-architecture.md](../01-riuinfo-protocol-and-architecture.md#32-linux-5x-gki-mtk_dbgpanel_reg_dump--vendorbindevmem-mt9219--mt5873).
 
 ## Bank `0x12430` — LPLL (8 fields)
 

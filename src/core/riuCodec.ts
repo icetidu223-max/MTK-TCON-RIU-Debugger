@@ -5,12 +5,85 @@ import type {
   BitSegment,
   GpoCommitTarget,
   IndirectAccessSpec,
+  Mt9219RiuConfig,
   RegisterItem,
   RiuBankMode,
+  RiuProtocolMode,
   RiuWriteCommand,
 } from './types';
 
 export const RIU_PROC_PATH = '/proc/utopia_mdb/riuinfo';
+export const MT9219_SYSFS_DBG_DIR = '/sys/devices/platform/mediatek-drm-tv-kms/mtk_dbg';
+export const MT9219_DEFAULT_RIU_PHYS_BASE = 0x1c000000;
+export const MT9219_CLKDBG_PROC_PATH = '/proc/clkdbg';
+export const MT9219_CLKDBG_MODULE_PATH = '/vendor/lib/modules/clk_dbg.ko';
+export const MT9219_CLKDBG_MODULE_FALLBACK_PATH = '/vendor_dlkm/lib/modules/clk_dbg.ko';
+
+export const DEFAULT_MT9219_RIU_CONFIG: Mt9219RiuConfig = {
+  sysfsDbgDir: MT9219_SYSFS_DBG_DIR,
+  riuPhysBase: MT9219_DEFAULT_RIU_PHYS_BASE,
+  writeBackend: 'clkdbg',
+  clkdbgProcPath: MT9219_CLKDBG_PROC_PATH,
+  clkdbgModulePath: MT9219_CLKDBG_MODULE_PATH,
+  devmemBin: 'devmem',
+  devmemWidthMode: 'bytes',
+};
+
+export type RiuFormatOptions = {
+  protocol?: RiuProtocolMode;
+  mt9219?: Partial<Mt9219RiuConfig>;
+};
+
+export function resolveMt9219Config(partial?: Partial<Mt9219RiuConfig>): Mt9219RiuConfig {
+  return {
+    sysfsDbgDir: (partial?.sysfsDbgDir || DEFAULT_MT9219_RIU_CONFIG.sysfsDbgDir).replace(/\/+$/, ''),
+    riuPhysBase:
+      partial?.riuPhysBase !== undefined && Number.isFinite(partial.riuPhysBase)
+        ? partial.riuPhysBase >>> 0
+        : DEFAULT_MT9219_RIU_CONFIG.riuPhysBase,
+    writeBackend: partial?.writeBackend ?? DEFAULT_MT9219_RIU_CONFIG.writeBackend,
+    clkdbgProcPath: (partial?.clkdbgProcPath || DEFAULT_MT9219_RIU_CONFIG.clkdbgProcPath).trim() || MT9219_CLKDBG_PROC_PATH,
+    clkdbgModulePath:
+      (partial?.clkdbgModulePath || DEFAULT_MT9219_RIU_CONFIG.clkdbgModulePath).trim() ||
+      MT9219_CLKDBG_MODULE_PATH,
+    devmemBin: (partial?.devmemBin || DEFAULT_MT9219_RIU_CONFIG.devmemBin).trim() || 'devmem',
+    devmemWidthMode: partial?.devmemWidthMode ?? DEFAULT_MT9219_RIU_CONFIG.devmemWidthMode,
+  };
+}
+
+export function formatMt9219ClkdbgEnsureCommand(partial?: Partial<Mt9219RiuConfig>): string {
+  const cfg = resolveMt9219Config(partial);
+  const proc = cfg.clkdbgProcPath;
+  const mod = cfg.clkdbgModulePath;
+  const fallback =
+    mod === MT9219_CLKDBG_MODULE_FALLBACK_PATH
+      ? MT9219_CLKDBG_MODULE_PATH
+      : MT9219_CLKDBG_MODULE_FALLBACK_PATH;
+  return `[ -e ${proc} ] || insmod ${mod} 2>/dev/null || insmod ${fallback}`;
+}
+
+/**
+ * Compute physical RIU MMIO address on MT9219 (MT5873):
+ *   physAddr = riuPhysBase + (bank16 << 9) + (wordOffset << 2)
+ * Verified against mt5873 DTB & mtk_hwreg.ko:
+ *   - riu-base = 0x1C000000
+ *   - TOP  0x1720 -> 0x1C2E4000, BK1730 0x1730 -> 0x1C2E6000
+ *   - MOD  0x2420 -> 0x1C484000, LPLL   0x2430 -> 0x1C486000, TCON 0x2440 -> 0x1C488000
+ *   - SC   0xA36F -> 0x1D46DE00, BKA4BF 0xA4BF -> 0x1D497E00
+ */
+export function computeMt9219PhysAddr(
+  bank: number,
+  offset: number,
+  riuPhysBase = MT9219_DEFAULT_RIU_PHYS_BASE,
+): number {
+  const bank16 = bank & 0xffff;
+  const off = offset & 0x7f;
+  return (riuPhysBase + (bank16 << 9) + (off << 2)) >>> 0;
+}
+
+export function formatMt9219DevmemWidth(cfg: Mt9219RiuConfig): string {
+  return cfg.devmemWidthMode === 'bits' ? '32' : '4';
+}
 
 export const DEFAULT_BANK_PREFIX_RULES: BankPrefixRule[] = [
   {
@@ -328,7 +401,7 @@ export function inferGpoCommitTarget(
   overrides: Record<string, number> = {},
   bankMode: RiuBankMode = '20bit',
 ): GpoCommitTarget | undefined {
-  // Check MT9216 / MT9011 / MT9219 TCON banks (0x3038 / 0x3039 / 0x303A)
+  // Check MT9216 / MT9011 TCON banks (0x3038 / 0x3039 / 0x303A)
   for (const seg of segments) {
     if (seg.bank16 === 0x3039) {
       const gpoIndex = (seg.offset >> 4) & 0x7;
@@ -359,7 +432,7 @@ export function inferGpoCommitTarget(
     }
   }
 
-  // Check MT9603 / MT9016 / MT9633 TCON banks (0x2446 / 0x2447 / 0x2448)
+  // Check MT9603 / MT9016 / MT9633 / MT9219 TCON banks (0x2446 / 0x2447 / 0x2448)
   let gpoIndex: number | undefined;
 
   for (const seg of segments) {
@@ -589,7 +662,8 @@ export function buildRegisterWriteCommands(
 
 /**
  * Build a deduplicated batch of write commands for multiple edited items.
- * Groups all GPO latch triggers cleanly around the writes for each touched GPO index.
+ * Coalesces contiguous direct WordW writes touching the same (bank20, offset) into a single
+ * masked/full-word write, and groups all GPO latch triggers cleanly around the batch.
  */
 export function buildBatchWriteCommands(
   entries: Array<{ item: RegisterItem; value: number }>,
@@ -599,13 +673,68 @@ export function buildBatchWriteCommands(
   const gpoTargets = new Map<number, GpoCommitTarget>();
   const coreCmds: RiuWriteCommand[] = [];
 
+  let pendingOrder: string[] = [];
+  let pendingMap = new Map<
+    string,
+    { bank20: number; offset: number; value: number; mask: number; names: string[] }
+  >();
+
+  const flushPending = (): void => {
+    for (const key of pendingOrder) {
+      const e = pendingMap.get(key)!;
+      const comment =
+        e.names.length <= 2
+          ? e.names.join(', ')
+          : `${e.names[0]} (+${e.names.length - 1} fields)`;
+      coreCmds.push({
+        kind: 'WordW',
+        bank20: e.bank20,
+        offset: e.offset,
+        value: e.value,
+        mask: e.mask,
+        comment,
+      });
+    }
+    pendingOrder = [];
+    pendingMap = new Map();
+  };
+
   for (const { item, value } of entries) {
     if (autoGpoCommit && item.gpoCommit) {
       gpoTargets.set(item.gpoCommit.gpoIndex, item.gpoCommit);
     }
     const itemCmds = buildRegisterWriteCommands(item, value, { autoGpoCommit: false });
-    coreCmds.push(...itemCmds);
+    if (item.indirect) {
+      flushPending();
+      coreCmds.push(...itemCmds);
+      continue;
+    }
+    for (const cmd of itemCmds) {
+      if (cmd.kind !== 'WordW') {
+        flushPending();
+        coreCmds.push(cmd);
+        continue;
+      }
+      const key = `${cmd.bank20}:${cmd.offset}`;
+      const existing = pendingMap.get(key);
+      if (!existing) {
+        pendingOrder.push(key);
+        pendingMap.set(key, {
+          bank20: cmd.bank20,
+          offset: cmd.offset,
+          value: (cmd.value & cmd.mask) & 0xffff,
+          mask: cmd.mask & 0xffff,
+          names: [cmd.comment || item.name],
+        });
+      } else {
+        existing.value = ((existing.value & ~cmd.mask) | (cmd.value & cmd.mask)) & 0xffff;
+        existing.mask = (existing.mask | cmd.mask) & 0xffff;
+        const label = cmd.comment || item.name;
+        if (!existing.names.includes(label)) existing.names.push(label);
+      }
+    }
   }
+  flushPending();
 
   const out: RiuWriteCommand[] = [];
   const sortedGpos = [...gpoTargets.values()].sort((a, b) => a.gpoIndex - b.gpoIndex);
@@ -633,7 +762,54 @@ export function buildBatchWriteCommands(
   return out;
 }
 
-export function formatRiuWriteCommand(cmd: RiuWriteCommand): string {
+export function formatRiuWriteCommand(
+  cmd: RiuWriteCommand,
+  options?: RiuFormatOptions,
+): string {
+  if (options?.protocol === 'mt9219-sysfs-devmem') {
+    const cfg = resolveMt9219Config(options.mt9219);
+    const physHex = formatHex(computeMt9219PhysAddr(cmd.bank20, cmd.offset, cfg.riuPhysBase), 8, true);
+
+    if (cfg.writeBackend === 'clkdbg') {
+      const proc = cfg.clkdbgProcPath;
+      if (cmd.kind === 'WordW1') {
+        const bitMaskHex = formatHex((1 << (cmd.bit & 0xf)) & 0xffff, 4, true);
+        const op = cmd.value === 1 ? 'reg_set' : 'reg_clr';
+        return `echo "${op} ${physHex} ${bitMaskHex}" > ${proc} && cat ${proc}`;
+      }
+      const mask16 = cmd.mask & 0xffff;
+      const val16 = cmd.value & mask16;
+      if (mask16 === 0xffff) {
+        return `echo "reg_write ${physHex} ${formatHex(val16, 4, true)}" > ${proc} && cat ${proc}`;
+      }
+      if (val16 === 0) {
+        return `echo "reg_clr ${physHex} ${formatHex(mask16, 4, true)}" > ${proc} && cat ${proc}`;
+      }
+      if (val16 === mask16) {
+        return `echo "reg_set ${physHex} ${formatHex(mask16, 4, true)}" > ${proc} && cat ${proc}`;
+      }
+      const keepMask = (~mask16) & 0xffff;
+      return `echo "reg_read ${physHex}" > ${proc} && v=$(cat ${proc}) && v=\${v##* } && [ "\${v#0x}" != "$v" ] && echo "reg_write ${physHex} $(printf '0x%04X' $(( ($v & ${formatHex(keepMask, 4, true)}) | ${formatHex(val16, 4, true)} )))" > ${proc} && cat ${proc}`;
+    }
+
+    const width = formatMt9219DevmemWidth(cfg);
+    if (cmd.kind === 'WordW1') {
+      const bitMask = (1 << (cmd.bit & 0xf)) & 0xffff;
+      if (cmd.value === 1) {
+        return `v=$(${cfg.devmemBin} ${physHex} ${width}) && ${cfg.devmemBin} ${physHex} ${width} $(printf '0x%04X' $(( ($v & 0xFFFF) | ${formatHex(bitMask, 4, true)} )))`;
+      }
+      const clearMask = (~bitMask) & 0xffff;
+      return `v=$(${cfg.devmemBin} ${physHex} ${width}) && ${cfg.devmemBin} ${physHex} ${width} $(printf '0x%04X' $(( $v & ${formatHex(clearMask, 4, true)} )))`;
+    }
+    const mask16 = cmd.mask & 0xffff;
+    const val16 = cmd.value & mask16;
+    if (mask16 === 0xffff) {
+      return `${cfg.devmemBin} ${physHex} ${width} ${formatHex(val16, 4, true)}`;
+    }
+    const keepMask = (~mask16) & 0xffff;
+    return `v=$(${cfg.devmemBin} ${physHex} ${width}) && ${cfg.devmemBin} ${physHex} ${width} $(printf '0x%04X' $(( ($v & ${formatHex(keepMask, 4, true)}) | ${formatHex(val16, 4, true)} )))`;
+  }
+
   const bankHex = formatRiuBankHex(cmd.bank20, false);
   const offHex = formatHex(cmd.offset, 2, false);
   if (cmd.kind === 'WordW1') {
@@ -644,23 +820,77 @@ export function formatRiuWriteCommand(cmd: RiuWriteCommand): string {
   return `echo WordW,${bankHex},${offHex},${valHex},${maskHex} > ${RIU_PROC_PATH}`;
 }
 
-export function formatRiuDumpCommand(bank20: number): string {
+export function formatRiuDumpCommand(
+  bank20: number,
+  options?: RiuFormatOptions,
+): string {
+  if (options?.protocol === 'mt9219-sysfs-devmem') {
+    const cfg = resolveMt9219Config(options.mt9219);
+    const bank16Hex = formatHex(bank20 & 0xffff, 4, true);
+    const dumpNode = `${cfg.sysfsDbgDir}/panel_reg_dump`;
+    return `echo ${bank16Hex} > ${dumpNode}; cat ${dumpNode}`;
+  }
   return `echo Dump,${formatRiuBankHex(bank20, false)} > ${RIU_PROC_PATH}`;
 }
 
-export function formatRiuWordReadCommand(bank20: number, offset: number): string {
+export function formatRiuWordReadCommand(
+  bank20: number,
+  offset: number,
+  options?: RiuFormatOptions,
+): string {
+  if (options?.protocol === 'mt9219-sysfs-devmem') {
+    const cfg = resolveMt9219Config(options.mt9219);
+    const physHex = formatHex(computeMt9219PhysAddr(bank20, offset, cfg.riuPhysBase), 8, true);
+    if (cfg.writeBackend === 'clkdbg') {
+      return `echo "reg_read ${physHex}" > ${cfg.clkdbgProcPath} && cat ${cfg.clkdbgProcPath}`;
+    }
+    const width = formatMt9219DevmemWidth(cfg);
+    return `${cfg.devmemBin} ${physHex} ${width}`;
+  }
   return `echo WordR,${formatRiuBankHex(bank20, false)},${formatHex(offset, 2, false)} > ${RIU_PROC_PATH}`;
 }
 
-export function formatRiuScript(cmds: RiuWriteCommand[], title = 'TCON RIU Update Script'): string {
-  const lines = [
-    `#!/bin/sh`,
-    `# ${title}`,
-    `# Target procfs: ${RIU_PROC_PATH}`,
-    '',
-  ];
+export function formatRiuStatusCommand(options?: RiuFormatOptions): string {
+  if (options?.protocol === 'mt9219-sysfs-devmem') {
+    const cfg = resolveMt9219Config(options.mt9219);
+    return `cat ${cfg.sysfsDbgDir}/tcon_status; cat ${cfg.sysfsDbgDir}/panel_mod_status; cat ${cfg.sysfsDbgDir}/tg_param`;
+  }
+  return 'cat /proc/utopia_mdb/pnl';
+}
+
+export function formatRiuScript(
+  cmds: RiuWriteCommand[],
+  title = 'TCON RIU Update Script',
+  options?: RiuFormatOptions,
+): string {
+  const isMt9219 = options?.protocol === 'mt9219-sysfs-devmem';
+  const cfg = isMt9219 ? resolveMt9219Config(options?.mt9219) : null;
+  const lines = isMt9219 && cfg
+    ? cfg.writeBackend === 'clkdbg'
+      ? [
+          `#!/bin/sh`,
+          `# ${title}`,
+          `# Target platform: MT9219 / MT5873 (RIU Phys Base: ${formatHex(cfg.riuPhysBase, 8, true)}, backend: ${cfg.clkdbgProcPath} via clk_dbg.ko)`,
+          `# Bank dump sysfs: ${cfg.sysfsDbgDir}/panel_reg_dump`,
+          '',
+          formatMt9219ClkdbgEnsureCommand(cfg),
+          '',
+        ]
+      : [
+          `#!/bin/sh`,
+          `# ${title}`,
+          `# Target platform: MT9219 / MT5873 (RIU Phys Base: ${formatHex(cfg.riuPhysBase, 8, true)}, ${cfg.devmemBin} width=${formatMt9219DevmemWidth(cfg)} [${cfg.devmemWidthMode}])`,
+          `# Bank dump sysfs: ${cfg.sysfsDbgDir}/panel_reg_dump`,
+          '',
+        ]
+    : [
+        `#!/bin/sh`,
+        `# ${title}`,
+        `# Target procfs: ${RIU_PROC_PATH}`,
+        '',
+      ];
   for (const cmd of cmds) {
-    const line = formatRiuWriteCommand(cmd);
+    const line = formatRiuWriteCommand(cmd, options);
     lines.push(cmd.comment ? `${line}  # ${cmd.comment}` : line);
   }
   return lines.join('\n') + '\n';
@@ -752,7 +982,143 @@ export function parseBankDumpOutput(text: string, expectedBank20?: number): Pars
     return { bank16: b.bank16, words: b.words, rowsParsed: rows };
   }
 
+  // Fallback to MT9219 mediatek-drm-tv-kms sysfs `panel_reg_dump` format
+  return parsePanelRegDumpOutput(text, expectedBank20);
+}
+
+/**
+ * Parse MT9219 (MT5873) Linux 5.x `mediatek-drm-tv.ko` sysfs `panel_reg_dump` output:
+ *   [BANK_REG]:0x2446
+ *
+ *    [00]  8000  0000  0000  0100  C000  0069  00C8  8000
+ *    [08]  0068  00F0  0000  0000  0000  0000  0000  0000
+ *   ...
+ *    [78]  0123  0001  0000  0000  0000  0000  0000  0000
+ */
+export function parsePanelRegDumpOutput(
+  text: string,
+  expectedBank20?: number,
+): ParsedBankDump | null {
+  const expected16 = expectedBank20 !== undefined ? expectedBank20 & 0xffff : undefined;
+  const lines = text.split(/\r?\n/);
+
+  type Block = { bank16: number | null; words: Uint16Array; rowsMask: number };
+  const blocks: Block[] = [];
+  let current: Block | null = null;
+
+  const bankRe = /\[BANK_REG\]\s*:\s*0x([0-9a-f]{1,6})/i;
+  const rowRe = /^\s*\[([0-9a-f]{2})\]\s+((?:[0-9a-f]{4}\s+){7}[0-9a-f]{4})\b/i;
+
+  for (const rawLine of lines) {
+    const bankMatch = bankRe.exec(rawLine);
+    if (bankMatch) {
+      current = {
+        bank16: Number.parseInt(bankMatch[1], 16) & 0xffff,
+        words: new Uint16Array(128),
+        rowsMask: 0,
+      };
+      blocks.push(current);
+      continue;
+    }
+
+    const rowMatch = rowRe.exec(rawLine);
+    if (rowMatch) {
+      const wordOffset = Number.parseInt(rowMatch[1], 16);
+      const rowIdx = wordOffset >> 3;
+      if (rowIdx < 0 || rowIdx >= 16 || (wordOffset & 7) !== 0) continue;
+      if (!current || (rowIdx === 0 && current.rowsMask !== 0)) {
+        current = {
+          bank16: null,
+          words: new Uint16Array(128),
+          rowsMask: 0,
+        };
+        blocks.push(current);
+      }
+      const hexWords = rowMatch[2].trim().split(/\s+/);
+      for (let i = 0; i < 8 && i < hexWords.length; i += 1) {
+        current.words[wordOffset + i] = Number.parseInt(hexWords[i], 16) & 0xffff;
+      }
+      current.rowsMask |= 1 << rowIdx;
+    }
+  }
+
+  const countBits = (m: number): number => {
+    let c = 0;
+    let x = m;
+    while (x) {
+      c += x & 1;
+      x >>>= 1;
+    }
+    return c;
+  };
+
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const b = blocks[i];
+    const rows = countBits(b.rowsMask);
+    if (rows === 0) continue;
+    if (expected16 !== undefined && b.bank16 !== null && b.bank16 !== expected16) continue;
+    if (rows === 16) {
+      return { bank16: b.bank16, words: b.words, rowsParsed: rows };
+    }
+  }
+
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const b = blocks[i];
+    const rows = countBits(b.rowsMask);
+    if (rows === 0) continue;
+    if (expected16 !== undefined && b.bank16 !== null && b.bank16 !== expected16) continue;
+    return { bank16: b.bank16, words: b.words, rowsParsed: rows };
+  }
+
   return null;
+}
+
+/**
+ * Parse MT9219 `clk_dbg.ko` `/proc/clkdbg` `reg_read` output:
+ *   readl(0xfa488c14): 0x00000069
+ * Returns the low 16-bit RIU word from the last matching line, or null if absent.
+ */
+export function parseClkdbgReadOutput(text: string): number | null {
+  const re = /\breadl\(\s*0x[0-9a-f]+\s*\)\s*:\s*0x([0-9a-f]{1,8})\b/gi;
+  let lastVal: number | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    lastVal = Number.parseInt(m[1], 16) & 0xffff;
+  }
+  return lastVal;
+}
+
+/**
+ * Parse MT9219 `clk_dbg.ko` `/proc/clkdbg` `reg_write` / `reg_set` / `reg_clr` confirmations:
+ *   writel(0xfa488964, 0x00000040): 0x00000000
+ * Returns the readback 16-bit words in execution order so callers can verify every write committed.
+ */
+export function parseClkdbgWriteOutputs(text: string): number[] {
+  const re = /\bwritel\(\s*0x[0-9a-f]+\s*,\s*0x[0-9a-f]+\s*\)\s*:\s*0x([0-9a-f]{1,8})\b/gi;
+  const results: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    results.push(Number.parseInt(m[1], 16) & 0xffff);
+  }
+  return results;
+}
+
+/**
+ * Parse Toybox `/vendor/bin/devmem` or BusyBox `devmem` single-word read output.
+ * Toybox prints `0x00000069` (or `0x69`) on its own line; ignores echoed commands and markers.
+ */
+export function parseDevmemReadOutput(text: string): number | null {
+  const lines = text.split(/\r?\n/);
+  let lastVal: number | null = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.includes('__TCON_END_') || line.includes('devmem')) continue;
+    const m = /^0x([0-9a-f]{1,8})$/i.exec(line);
+    if (m) {
+      lastVal = Number.parseInt(m[1], 16) & 0xffff;
+    }
+  }
+  return lastVal;
 }
 
 /**

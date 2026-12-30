@@ -5,14 +5,18 @@ import {
 } from '../core/demoWorkbook';
 import {
   DEFAULT_BANK_PREFIX_RULES,
+  DEFAULT_MT9219_RIU_CONFIG,
   buildBatchWriteCommands,
   buildRegisterWriteCommands,
   formatHex,
   formatRiuBankHex,
   formatRiuScript,
+  formatRiuStatusCommand,
   mapBank16ToRiu20,
+  resolveMt9219Config,
   unpackRegisterFromDump,
 } from '../core/riuCodec';
+import type { RiuFormatOptions } from '../core/riuCodec';
 import {
   LPLL_BANK16,
   LPLL_OFFSET_SET_HI,
@@ -28,11 +32,13 @@ import {
 import type {
   BankPrefixRule,
   ConsoleLogEntry,
+  Mt9219RiuConfig,
   ParsedTconWorkbook,
   PatchItem,
   RegisterItem,
   RegisterSheet,
   RiuBankMode,
+  RiuProtocolMode,
   RiuWriteCommand,
 } from '../core/types';
 import {
@@ -67,9 +73,11 @@ export type AppState = {
   selectedItemId: string | null;
   expandedBitItems: Set<string>;
 
-  // Bank prefix config
+  // Bank prefix & protocol config
   prefixRules: BankPrefixRule[];
   bankOverrides: Record<string, number>;
+  riuProtocol: RiuProtocolMode;
+  mt9219Config: Mt9219RiuConfig;
 
   // UART state
   transportKind: TransportKind;
@@ -104,6 +112,7 @@ export class DebuggerStore {
   private ctrlCTimer: ReturnType<typeof setInterval> | null = null;
   private ctrlCRxTail = '';
   private unsubCtrlCRx: (() => void) | null = null;
+  private probedProtocol: RiuProtocolMode | null = null;
 
   private neutralinoTransport = new NeutralinoComTransport();
   private webSerialTransport = new WebSerialTransport();
@@ -117,9 +126,22 @@ export class DebuggerStore {
       (dir, text) => this.appendLog(dir, text),
       () => {
         this.stopCtrlCFlood(false);
+        this.probedProtocol = null;
         this.state.connected = false;
         this.state.connectionLabel = '';
         this.state.busyLabel = null;
+        this.emit();
+      },
+      (protocol, mt9219Config) => {
+        this.probedProtocol = protocol;
+        this.state.riuProtocol = protocol;
+        this.state.workbook.riuProtocol = protocol;
+        this.state.mt9219Config = resolveMt9219Config(mt9219Config);
+        this.showToast(
+          'ok',
+          `Auto-switched to GKI sysfs panel_reg_dump + ${this.state.mt9219Config.writeBackend}`,
+          4500,
+        );
         this.emit();
       },
     );
@@ -148,6 +170,8 @@ export class DebuggerStore {
 
       prefixRules: DEFAULT_BANK_PREFIX_RULES.map((r) => ({ ...r })),
       bankOverrides: {},
+      riuProtocol: demo.riuProtocol,
+      mt9219Config: { ...DEFAULT_MT9219_RIU_CONFIG },
 
       transportKind: defaultKind,
       ports: [],
@@ -178,6 +202,13 @@ export class DebuggerStore {
 
   getState(): AppState {
     return this.state;
+  }
+
+  getRiuFormatOptions(): RiuFormatOptions {
+    return {
+      protocol: this.state.riuProtocol,
+      mt9219: this.state.mt9219Config,
+    };
   }
 
   subscribe(listener: Listener): () => void {
@@ -250,16 +281,26 @@ export class DebuggerStore {
         parsed.banks[0]?.riuBank20 ??
         0x12446;
       this.state.searchQuery = '';
+      const activeProto =
+        this.state.connected && this.probedProtocol ? this.probedProtocol : parsed.riuProtocol;
+      this.state.riuProtocol = activeProto;
+      parsed.riuProtocol = activeProto;
+      this.session.setProtocol(activeProto, this.state.mt9219Config);
       this.session.clearCache();
       this.mockTransport.seedFromWorkbook(parsed, true);
 
       const totalRegs = parsed.itemsById.size;
       const encTag = parsed.wasEncrypted ? ' (RC4 + Graffito decrypted)' : '';
+      const mtBackend = this.state.mt9219Config.writeBackend;
+      const protoTag =
+        activeProto === 'mt9219-sysfs-devmem'
+          ? `GKI sysfs+${mtBackend}`
+          : `riuinfo ${parsed.riuBankMode}`;
       this.appendLog(
         'info',
-        `Loaded ${fileName}${encTag}: ${parsed.sheets.length} sheets, ${totalRegs} registers, ${parsed.banks.length} banks.`,
+        `Loaded ${fileName}${encTag}: ${parsed.sheets.length} sheets, ${totalRegs} registers, ${parsed.banks.length} banks [${protoTag}].`,
       );
-      this.showToast('ok', `Loaded ${fileName} (${totalRegs} registers)`);
+      this.showToast('ok', `Loaded ${fileName} (${totalRegs} registers · ${protoTag})`);
       this.emit();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -282,12 +323,27 @@ export class DebuggerStore {
       preset.banks.find((b) => b.bank16 === 0x2423 || b.bank16 === 0x111e)?.riuBank20 ??
       preset.banks[0]?.riuBank20 ??
       0x12446;
+    const activeProto =
+      this.state.connected && this.probedProtocol ? this.probedProtocol : preset.riuProtocol;
+    this.state.riuProtocol = activeProto;
+    preset.riuProtocol = activeProto;
+    this.session.setProtocol(activeProto, this.state.mt9219Config);
     this.session.clearCache();
     this.mockTransport.seedFromWorkbook(preset, true);
-    const label = presetId === 'mt9216' ? 'MT9216 / MT9011 / MT9219' : 'MT9603 / MT9016 / MT9633';
+    const mtBackend = this.state.mt9219Config.writeBackend;
+    const label =
+      presetId === 'mt9219'
+        ? `MT9219 / MT5873 (sysfs + ${mtBackend})`
+        : presetId === 'mt9216'
+          ? 'MT9216 / MT9011'
+          : 'MT9603 / MT9016 / MT9633';
+    const protoDesc =
+      activeProto === 'mt9219-sysfs-devmem'
+        ? `GKI sysfs panel_reg_dump + ${mtBackend === 'clkdbg' ? '/proc/clkdbg (clk_dbg.ko)' : this.state.mt9219Config.devmemBin} (base ${formatHex(this.state.mt9219Config.riuPhysBase, 8)})`
+        : `RIU ${preset.riuBankMode === '16bit' ? '16-bit raw' : '20-bit prefixed'} /proc/utopia_mdb/riuinfo`;
     this.appendLog(
       'info',
-      `Switched to built-in ${label} preset (RIU ${preset.riuBankMode === '16bit' ? '16-bit raw' : '20-bit prefixed'}; ready for live tuning without .xls).`,
+      `Switched to built-in ${label} preset (${protoDesc}; ready for live tuning without .xls).`,
     );
     this.showToast('ok', `Switched preset: ${label}`);
     this.emit();
@@ -547,7 +603,13 @@ export class DebuggerStore {
   getLpllBank20(): number {
     const entry = this.state.workbook.bankMap.get('LPLL');
     if (entry) return entry.riuBank20;
-    return mapBank16ToRiu20(LPLL_BANK16, 'LPLL', this.state.prefixRules, this.state.bankOverrides);
+    return mapBank16ToRiu20(
+      LPLL_BANK16,
+      'LPLL',
+      this.state.prefixRules,
+      this.state.bankOverrides,
+      this.state.workbook.riuBankMode,
+    );
   }
 
   private getSscStepMask(): number {
@@ -665,7 +727,13 @@ export class DebuggerStore {
     }
     const tcbk1 =
       this.state.workbook.bankMap.get('TCBK1')?.riuBank20 ??
-      mapBank16ToRiu20(0x2441, 'TCBK1', this.state.prefixRules, this.state.bankOverrides);
+      mapBank16ToRiu20(
+        0x2441,
+        'TCBK1',
+        this.state.prefixRules,
+        this.state.bankOverrides,
+        this.state.workbook.riuBankMode,
+      );
     try {
       await this.session.writeCommands([
         { kind: 'WordW1', bank20: tcbk1, offset: 0x7d, value: 0, bit: 9 },
@@ -770,9 +838,26 @@ export class DebuggerStore {
     rules: BankPrefixRule[],
     overrides: Record<string, number>,
     bankMode?: RiuBankMode,
+    protocol?: RiuProtocolMode,
+    mt9219Config?: Partial<Mt9219RiuConfig>,
   ): void {
     this.state.prefixRules = rules.map((r) => ({ ...r }));
     this.state.bankOverrides = { ...overrides };
+    if (protocol) {
+      this.state.riuProtocol = protocol;
+      this.state.workbook.riuProtocol = protocol;
+      if (this.state.connected) {
+        this.probedProtocol = protocol;
+      }
+    }
+    if (mt9219Config) {
+      this.state.mt9219Config = resolveMt9219Config({
+        ...this.state.mt9219Config,
+        ...mt9219Config,
+      });
+    }
+    this.session.setProtocol(this.state.riuProtocol, this.state.mt9219Config);
+    this.mockTransport.setProtocol(this.state.riuProtocol, this.state.mt9219Config.riuPhysBase);
     reapplyBankPrefixRules(
       this.state.workbook,
       this.state.prefixRules,
@@ -785,10 +870,11 @@ export class DebuggerStore {
       this.state.rawBank20;
     this.session.clearCache();
     this.mockTransport.seedFromWorkbook(this.state.workbook, true);
-    this.showToast(
-      'ok',
-      `Bank mapping updated (${this.state.workbook.riuBankMode === '16bit' ? '16-bit raw' : '20-bit prefixed'})`,
-    );
+    const protoLabel =
+      this.state.riuProtocol === 'mt9219-sysfs-devmem'
+        ? `MT9219 sysfs+${this.state.mt9219Config.writeBackend} @ ${formatHex(this.state.mt9219Config.riuPhysBase, 8)}`
+        : `riuinfo (${this.state.workbook.riuBankMode === '16bit' ? '16-bit raw' : '20-bit prefixed'})`;
+    this.showToast('ok', `RIU configuration updated (${protoLabel})`);
     this.emit();
   }
 
@@ -874,7 +960,9 @@ export class DebuggerStore {
       this.emit();
       if (this.state.transportKind === 'mock-board') {
         this.mockTransport.seedFromWorkbook(this.state.workbook, true);
+        this.mockTransport.setProtocol(this.state.riuProtocol, this.state.mt9219Config.riuPhysBase);
       }
+      this.session.setProtocol(this.state.riuProtocol, this.state.mt9219Config);
       const label = await transport.connect({
         portId: this.state.selectedPortId || undefined,
         baudRate: this.state.baudRate,
@@ -907,6 +995,7 @@ export class DebuggerStore {
       }
     }
     this.state.connected = false;
+    this.probedProtocol = null;
     this.state.connectionLabel = '';
     this.state.busyLabel = null;
     this.appendLog('info', 'UART disconnected.');
@@ -919,14 +1008,46 @@ export class DebuggerStore {
       return;
     }
     try {
-      this.state.busyLabel = 'Probing riuinfo...';
+      this.state.busyLabel = 'Probing RIU / MT9219 sysfs...';
       this.emit();
       const res = await this.session.probeBoard();
       this.state.busyLabel = null;
-      if (res.riuinfoOk) {
-        this.showToast('ok', 'Probe OK: /proc/utopia_mdb/riuinfo is accessible');
+
+      if (res.detectedProtocol === 'mt9219-sysfs-devmem') {
+        const switched = this.state.riuProtocol !== 'mt9219-sysfs-devmem';
+        this.probedProtocol = 'mt9219-sysfs-devmem';
+        this.state.riuProtocol = 'mt9219-sysfs-devmem';
+        this.state.workbook.riuProtocol = 'mt9219-sysfs-devmem';
+        this.state.mt9219Config = this.session.getMt9219Config();
+        this.session.setProtocol('mt9219-sysfs-devmem', this.state.mt9219Config);
+        const rwReady = res.clkdbgOk || res.devmemOk;
+        const backendInfo = res.clkdbgOk
+          ? `${this.state.mt9219Config.clkdbgProcPath} (clk_dbg.ko${res.clkdbgLoadedByProbe ? ', auto-loaded' : ''})`
+          : res.devmemOk
+            ? `${this.state.mt9219Config.devmemBin} (${this.state.mt9219Config.devmemWidthMode === 'bytes' ? 'Toybox 4B' : 'BusyBox 32b'})`
+            : `read-only (/proc/clkdbg unavailable${res.clkdbgError ? `: ${res.clkdbgError}` : ''} & /dev/mem missing — try 'su; setenforce 0; insmod ${this.state.mt9219Config.clkdbgModulePath}')`;
+        const msg = switched
+          ? `Detected GKI sysfs panel_reg_dump + ${backendInfo} — switched protocol automatically`
+          : `Probe OK: GKI sysfs panel_reg_dump + ${backendInfo}`;
+        this.appendLog(rwReady ? 'info' : 'warn', msg);
+        this.showToast(rwReady ? 'ok' : 'warn', msg, rwReady ? 4500 : 6500);
+      } else if (res.riuinfoOk) {
+        const switched = this.state.riuProtocol !== 'utopia-riuinfo';
+        this.probedProtocol = 'utopia-riuinfo';
+        this.state.riuProtocol = 'utopia-riuinfo';
+        this.state.workbook.riuProtocol = 'utopia-riuinfo';
+        this.session.setProtocol('utopia-riuinfo');
+        const msg = switched
+          ? 'Detected /proc/utopia_mdb/riuinfo — switched protocol to Legacy Utopia'
+          : 'Probe OK: /proc/utopia_mdb/riuinfo is accessible';
+        this.appendLog('info', msg);
+        this.showToast('ok', msg);
       } else {
-        this.showToast('warn', 'Shell responded, but /proc/utopia_mdb/riuinfo was not found');
+        this.showToast(
+          'warn',
+          'Shell responded, but neither /proc/utopia_mdb/riuinfo nor MT9219 panel_reg_dump was found',
+          5000,
+        );
       }
       this.emit();
     } catch (err) {
@@ -936,6 +1057,10 @@ export class DebuggerStore {
       this.showToast('err', msg, 5000);
       this.emit();
     }
+  }
+
+  async sendStatusCommand(): Promise<void> {
+    await this.sendManualShellLine(formatRiuStatusCommand(this.getRiuFormatOptions()));
   }
 
   async readSingleItem(itemId: string): Promise<void> {
@@ -1090,6 +1215,49 @@ export class DebuggerStore {
     await this.readItemsViaBankDump(allDirect, 'All Sheets');
   }
 
+  getActivePageWritableItems(): RegisterItem[] {
+    const sheet = this.getActiveSheetObj();
+    if (!sheet) return [];
+    const iface = this.state.interfaceFilter;
+    return sheet.items.filter((item) => {
+      if (this.state.activeGroup !== '__ALL__' && item.group !== this.state.activeGroup) {
+        return false;
+      }
+      if (!item.addressable || item.currentValue === null) return false;
+      if (
+        iface !== '__ALL__' &&
+        item.interfaces.length > 0 &&
+        !item.interfaces.some((x) => x.toLowerCase() === iface.toLowerCase())
+      ) {
+        return false;
+      }
+      if (!this.state.showHidden) {
+        const attr = item.attribute.toLowerCase();
+        if (attr === 'ignore' || attr === 'r_private' || attr === 'commented') {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  async writeActivePageToHardware(): Promise<void> {
+    if (!this.state.connected) {
+      this.showToast('warn', 'Please connect UART first');
+      return;
+    }
+    const items = this.getActivePageWritableItems();
+    if (items.length === 0) {
+      this.showToast('warn', 'No writable registers in current page');
+      return;
+    }
+    const pageLabel =
+      this.state.activeGroup === '__ALL__'
+        ? this.state.activeSheet
+        : this.state.activeGroup;
+    await this.writeRegisterSetToHardware(items, pageLabel);
+  }
+
   async writeActiveGroup(): Promise<void> {
     if (!this.state.connected) {
       this.showToast('warn', 'Please connect UART first');
@@ -1102,43 +1270,86 @@ export class DebuggerStore {
       this.showToast('warn', 'No writable registers in current group');
       return;
     }
+    const label =
+      this.state.activeGroup === '__ALL__'
+        ? this.state.activeSheet
+        : this.state.activeGroup;
+    await this.writeRegisterSetToHardware(visible, label);
+  }
 
+  private async writeRegisterSetToHardware(
+    items: RegisterItem[],
+    label: string,
+  ): Promise<void> {
     const isPowerSeq = this.state.activeSheet.toLowerCase() === 'power_sequence';
     try {
-      this.state.busyLabel = `Writing ${visible.length} registers in group...`;
+      this.state.busyLabel = `Writing ${label} (${items.length} regs)...`;
       this.emit();
 
+      let totalCmds = 0;
       if (isPowerSeq) {
-        const ordered = [...visible].sort(
+        const ordered = [...items].sort(
           (a, b) => (a.priority ?? a.rowIndex) - (b.priority ?? b.rowIndex),
         );
         for (let i = 0; i < ordered.length; i += 1) {
           const item = ordered[i];
           this.state.busyLabel = `Power sequence ${i + 1}/${ordered.length}: ${item.name}`;
           this.emit();
-          await this.session.writeRegister(item, item.currentValue!, false);
+          const sent = await this.session.writeRegister(item, item.currentValue!, false);
+          totalCmds += sent.length;
           item.boardValue = item.currentValue;
           if (item.delayMs && item.delayMs > 0) {
             await delayMsAsync(item.delayMs);
           }
         }
       } else {
-        const entries = visible.map((item) => ({ item, value: item.currentValue! }));
-        await this.session.writeBatch(entries, this.state.autoGpoCommit);
-        for (const item of visible) {
-          item.boardValue = item.currentValue;
+        const standardEntries = items
+          .filter((i) => !i.sscRole)
+          .map((item) => ({ item, value: item.currentValue! }));
+        const sscItems = items.filter((i) => Boolean(i.sscRole));
+
+        if (standardEntries.length > 0) {
+          const sent = await this.session.writeBatch(standardEntries, this.state.autoGpoCommit);
+          totalCmds += sent.length;
+          for (const { item, value } of standardEntries) {
+            item.boardValue = value;
+          }
+        }
+        if (sscItems.length > 0) {
+          const lpll20 = this.getLpllBank20();
+          if (!readLpllSetFromDumps(this.session.getBankDumps(), lpll20)) {
+            await this.session.readWord(lpll20, LPLL_OFFSET_SET_LO);
+            await this.session.readWord(lpll20, LPLL_OFFSET_SET_HI);
+          }
+          const ctx = this.findSscCompanionValues();
+          const { cmds } = buildSscWriteCommands({
+            role: sscItems.some((i) => i.sscRole === 'fmodulation') ? 'fmodulation' : 'percentage',
+            lpllBank20: lpll20,
+            lpllSet: ctx.lpllSet,
+            fmodKhz: ctx.fmodKhz,
+            percentage: ctx.percentage,
+            stepMask: ctx.stepMask,
+          });
+          await this.session.writeCommands(cmds);
+          totalCmds += cmds.length;
+          for (const item of sscItems) {
+            item.boardValue = item.currentValue;
+          }
         }
       }
 
       this.state.busyLabel = null;
-      this.appendLog('info', `Wrote all ${visible.length} registers in ${this.state.activeGroup}.`);
-      this.showToast('ok', `Wrote ${visible.length} group registers to board`);
+      this.appendLog(
+        'info',
+        `Wrote ${label}: ${items.length} registers (${totalCmds} RIU cmds) to HW.`,
+      );
+      this.showToast('ok', `Wrote ${label} (${items.length} regs · ${totalCmds} cmds) to HW`);
       this.emit();
     } catch (err) {
       this.state.busyLabel = null;
       const msg = err instanceof Error ? err.message : String(err);
-      this.appendLog('err', `Group write failed: ${msg}`);
-      this.showToast('err', `Group write failed: ${msg}`, 5000);
+      this.appendLog('err', `Write ${label} failed: ${msg}`);
+      this.showToast('err', `Write ${label} failed: ${msg}`, 5000);
       this.emit();
     }
   }
@@ -1498,13 +1709,18 @@ export class DebuggerStore {
     return formatRiuScript(
       cmds,
       `TCON RIU Patch Script (${entries.length} registers from ${this.state.workbook.fileName})`,
+      this.getRiuFormatOptions(),
     );
   }
 
   buildScriptForSingleItem(item: RegisterItem): string {
     if (!item.addressable || item.currentValue === null) return '';
     const cmds = this.resolveCommandsForItem(item, item.currentValue);
-    return formatRiuScript(cmds, `${item.sheet} / ${item.group} / ${item.name}`);
+    return formatRiuScript(
+      cmds,
+      `${item.sheet} / ${item.group} / ${item.name}`,
+      this.getRiuFormatOptions(),
+    );
   }
 
   exportLosslessWorkbook(): { fileName: string; bytes: Uint8Array; modeLabel: string } {

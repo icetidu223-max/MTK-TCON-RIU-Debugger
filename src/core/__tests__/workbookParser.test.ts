@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as XLSX from 'xlsx';
 import { createBuiltinPresetWorkbook, createDemoWorkbook } from '../demoWorkbook';
 import { buildRegisterWriteCommands, formatRiuWriteCommand } from '../riuCodec';
 import { parseRangeSpec, parseTconWorkbookBuffer } from '../workbookParser';
@@ -166,4 +167,79 @@ test('MT9603 built-in preset includes 32-bit P2P_CMD0/1 (20-bit RIU) and MT9216 
     offset: 0x59,
     bit: 8,
   });
+});
+
+test('MT9219 (MT5873) built-in preset & workbook auto-detection (SoC + BK1730 / Project Name)', () => {
+  const mt9219 = createBuiltinPresetWorkbook('mt9219');
+  assert.equal(mt9219.riuProtocol, 'mt9219-sysfs-devmem');
+  assert.equal(mt9219.riuBankMode, '16bit');
+
+  const mod = mt9219.sheets.find((s) => s.name === 'MOD')!;
+  const peEn14 = mod.items.find((i) => i.name === 'gcr_pe_en_ch_13_00')!;
+  assert.ok(peEn14);
+  assert.equal(peEn14.totalBits, 14);
+  assert.equal(peEn14.segments[0].riuBank20, 0x2423);
+
+  const panel = mt9219.sheets.find((s) => s.name === 'Panel')!;
+  const finePh1 = panel.items.find((i) => i.name === 'LPLL1_fine_phsel1')!;
+  assert.ok(finePh1);
+  assert.equal(finePh1.segments[0].riuBank20, 0x2430);
+  assert.equal(finePh1.segments[0].offset, 0x34);
+
+  const sc = mt9219.sheets.find((s) => s.name === 'SC')!;
+  const frc = sc.items.find((i) => i.name === 'dither_frc_on')!;
+  assert.ok(frc);
+  assert.equal(frc.segments[0].riuBank20, 0xa324);
+  assert.equal(frc.segments[0].offset, 0x3f);
+
+  const gpio = mt9219.sheets.find((s) => s.name === 'GPIO')!;
+  const gpo0Lcnt = gpio.items.find((i) => i.name === 'gpo0_entry0_cmd1_LCNT')!;
+  assert.deepEqual(gpo0Lcnt.gpoCommit, {
+    gpoIndex: 0,
+    riuBank20: 0x2444,
+    offset: 0x59,
+    bit: 0,
+  });
+  const gpo16En = gpio.items.find((i) => i.name === 'gpo16_en')!;
+  assert.deepEqual(gpo16En.gpoCommit, {
+    gpoIndex: 16,
+    riuBank20: 0x2445,
+    offset: 0x59,
+    bit: 0,
+  });
+
+  // Generic-named MT9219 workbook with Chip Family="SoC", Device ID="0x0111", and BK1730=0x1730 auto-detects as MT9219!
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.aoa_to_sheet([
+      ['Format Version', '2.0'],
+      ['Project Name', 'Generic_FHD'],
+      ['Chip Family', 'SoC'],
+      ['Chip Device ID Address', '0x0108CC'],
+      ['Chip Device ID No.', '0x0111'],
+      ['Bank Name', 'Bank Number'],
+      ['MODA1', '0x2423'],
+      ['LPLL', '0x2430'],
+      ['TCBK6', '0x2446'],
+      ['SCA0', '0xA3A0'],
+      ['BK1730', '0x1730'],
+    ]),
+    'Main',
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.aoa_to_sheet([
+      ['*Begin*'],
+      ['Group', 'Name', 'Attribute', 'Tag', 'Interface', 'Bank', 'Sub-Bank', 'Address', 'Value', 'UI Type', 'Range', 'Description'],
+      ['TIMING', 'PanelHTotal', '', '', '', 'SCA0', '', '0x13[15:0]', 2199, 'Editbox', '[0,65535]', 'HTotal-1'],
+    ]),
+    'SC',
+  );
+  const rawBytes = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer | Uint8Array;
+  const u8 = Uint8Array.from(rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes));
+  const autoMt9219 = parseTconWorkbookBuffer('panel_generic.xlsx', u8.buffer);
+  assert.equal(autoMt9219.riuProtocol, 'mt9219-sysfs-devmem');
+  assert.equal(autoMt9219.riuBankMode, '16bit');
+  assert.equal(autoMt9219.sheets[0].items[0].segments[0].riuBank20, 0xa3a0);
 });

@@ -4,10 +4,19 @@ import {
   DEFAULT_BANK_PREFIX_RULES,
   buildBatchWriteCommands,
   buildRegisterWriteCommands,
+  computeMt9219PhysAddr,
+  formatRiuDumpCommand,
+  formatRiuScript,
+  formatRiuStatusCommand,
+  formatRiuWordReadCommand,
   formatRiuWriteCommand,
   inferGpoCommitTarget,
   mapBank16ToRiu20,
   parseBankDumpOutput,
+  parseClkdbgReadOutput,
+  parseClkdbgWriteOutputs,
+  parseDevmemReadOutput,
+  parsePanelRegDumpOutput,
   parseRegisterAddress,
   parseWordReadOutput,
   unpackRegisterFromDump,
@@ -198,15 +207,30 @@ test('buildRegisterWriteCommands generates atomic GPO shadow latch around WordW 
     'echo WordW,0x12441,0x16,0xABC0,0xFFF0 > /proc/utopia_mdb/riuinfo',
   );
 
-  // Batch write deduplicates GPO shadow hold/latch
+  // Batch write deduplicates GPO shadow hold/latch AND coalesces same-word fields across items
+  const entryEn = parseRegisterAddress('TCBK6', '0x05[15:15]', bankMap);
+  const entryEnItem: RegisterItem = {
+    ...item,
+    id: 'GPIO!K9',
+    rowIndex: 9,
+    name: 'gpo0_entry0_en',
+    segments: entryEn.segments,
+    gpoCommit: inferGpoCommitTarget('GPO0', entryEn.segments),
+    totalBits: entryEn.totalBits,
+  };
   const batch = buildBatchWriteCommands(
     [
       { item, value: 101 },
+      { item: entryEnItem, value: 1 },
       { item, value: 105 },
     ],
     { autoGpoCommit: true },
   );
   assert.equal(batch.filter((c) => c.kind === 'WordW1').length, 2);
+  const wordWrites = batch.filter((c) => c.kind === 'WordW');
+  assert.equal(wordWrites.length, 1);
+  assert.equal(wordWrites[0].kind === 'WordW' ? wordWrites[0].mask : 0, 0x9fff);
+  assert.equal(wordWrites[0].kind === 'WordW' ? wordWrites[0].value : 0, 0x8069);
 });
 
 test('parseBankDumpOutput and parseWordReadOutput match MT9016/MT9603 dmesg formats', () => {
@@ -327,4 +351,199 @@ test('LPLL SSC formula forward/reverse round-trip computes exact 0x18 (SPAN) and
   const mt9216Pct = decodePercentageFromHardware(0x2e916a9, 0x78c, 0x1f9);
   assert.ok(mt9216Fmod !== null && Math.abs(mt9216Fmod - 19.2) < 0.2);
   assert.ok(mt9216Pct !== null && Math.abs(mt9216Pct - 2.0) < 0.05);
+});
+
+test('MT9219 (MT5873) physical address mapping, sysfs panel_reg_dump parser, /proc/clkdbg & devmem commands', () => {
+  // Verify exact DTB-matched physical RIU addresses (riu-base = 0x1C000000)
+  assert.equal(computeMt9219PhysAddr(0x1720, 0x00), 0x1c2e4000); // TOP / pinctrl
+  assert.equal(computeMt9219PhysAddr(0x1730, 0x00), 0x1c2e6000); // BK1730 / gpio
+  assert.equal(computeMt9219PhysAddr(0x2422, 0x00), 0x1c484400); // MODD1
+  assert.equal(computeMt9219PhysAddr(0x2430, 0x0f), 0x1c48603c); // LPLL_SET LO
+  assert.equal(computeMt9219PhysAddr(0x2440, 0x00), 0x1c488000); // TCBK0
+  assert.equal(computeMt9219PhysAddr(0x2446, 0x05), 0x1c488c14); // TCBK6[0x05]
+  assert.equal(computeMt9219PhysAddr(0xa324, 0x3f), 0x1d4648fc); // SC24[0x3F] dither_frc_on
+  assert.equal(computeMt9219PhysAddr(0xa3a0, 0x13), 0x1d47404c); // SCA0[0x13] PanelHTotal
+  assert.equal(computeMt9219PhysAddr(0xa4bf, 0x00), 0x1d497e00); // dip0 base
+  // 20-bit bank IDs strip high nibble automatically
+  assert.equal(computeMt9219PhysAddr(0x12446, 0x05), 0x1c488c14);
+  assert.equal(computeMt9219PhysAddr(0x3a3a0, 0x13), 0x1d47404c);
+
+  // Default MT9219 backend is /proc/clkdbg (clk_dbg.ko) — works on GKI kernels with CONFIG_DEVMEM=n
+  const mtOpts = { protocol: 'mt9219-sysfs-devmem' as const };
+  const mtDevmemOpts = {
+    protocol: 'mt9219-sysfs-devmem' as const,
+    mt9219: { writeBackend: 'devmem' as const },
+  };
+  assert.equal(
+    formatRiuDumpCommand(0x2446, mtOpts),
+    'echo 0x2446 > /sys/devices/platform/mediatek-drm-tv-kms/mtk_dbg/panel_reg_dump; cat /sys/devices/platform/mediatek-drm-tv-kms/mtk_dbg/panel_reg_dump',
+  );
+  assert.equal(
+    formatRiuWordReadCommand(0x2446, 0x05, mtOpts),
+    'echo "reg_read 0x1C488C14" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+  assert.equal(formatRiuWordReadCommand(0x2446, 0x05, mtDevmemOpts), 'devmem 0x1C488C14 4');
+  assert.equal(
+    formatRiuWordReadCommand(0x2446, 0x05, {
+      protocol: 'mt9219-sysfs-devmem',
+      mt9219: { writeBackend: 'devmem', devmemBin: 'busybox devmem', devmemWidthMode: 'bits' },
+    }),
+    'busybox devmem 0x1C488C14 32',
+  );
+  assert.match(formatRiuStatusCommand(mtOpts), /tcon_status.*panel_mod_status.*tg_param/);
+
+  // clkdbg full-word write (mask 0xFFFF)
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW', bank20: 0xa3a0, offset: 0x13, value: 0x0897, mask: 0xffff },
+      mtOpts,
+    ),
+    'echo "reg_write 0x1D47404C 0x0897" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+  // clkdbg atomic all-0 / all-1 masked writes use reg_clr / reg_set
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW', bank20: 0xa324, offset: 0x3f, value: 0x0000, mask: 0x0001 },
+      mtOpts,
+    ),
+    'echo "reg_clr 0x1D4648FC 0x0001" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW', bank20: 0x2448, offset: 0x00, value: 0x7000, mask: 0x7000 },
+      mtOpts,
+    ),
+    'echo "reg_set 0x1C489000 0x7000" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+  // clkdbg mixed-bit masked write uses glitch-free reg_read -> reg_write guarded by 0x check
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW', bank20: 0x2446, offset: 0x05, value: 0x0069, mask: 0x1fff },
+      mtOpts,
+    ),
+    'echo "reg_read 0x1C488C14" > /proc/clkdbg && v=$(cat /proc/clkdbg) && v=${v##* } && [ "${v#0x}" != "$v" ] && echo "reg_write 0x1C488C14 $(printf \'0x%04X\' $(( ($v & 0xE000) | 0x0069 )))" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+  // clkdbg single-bit WordW1 clear/set use kernel-atomic reg_clr / reg_set
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW1', bank20: 0x2444, offset: 0x59, value: 0, bit: 6 },
+      mtOpts,
+    ),
+    'echo "reg_clr 0x1C488964 0x0040" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW1', bank20: 0x2444, offset: 0x59, value: 1, bit: 6 },
+      mtOpts,
+    ),
+    'echo "reg_set 0x1C488964 0x0040" > /proc/clkdbg && cat /proc/clkdbg',
+  );
+
+  // Optional devmem backend still emits guarded RMW commands
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW', bank20: 0xa3a0, offset: 0x13, value: 0x0897, mask: 0xffff },
+      mtDevmemOpts,
+    ),
+    'devmem 0x1D47404C 4 0x0897',
+  );
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW', bank20: 0x2446, offset: 0x05, value: 0x0069, mask: 0x1fff },
+      mtDevmemOpts,
+    ),
+    "v=$(devmem 0x1C488C14 4) && devmem 0x1C488C14 4 $(printf '0x%04X' $(( ($v & 0xE000) | 0x0069 )))",
+  );
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW1', bank20: 0x2444, offset: 0x59, value: 0, bit: 0 },
+      mtDevmemOpts,
+    ),
+    "v=$(devmem 0x1C488964 4) && devmem 0x1C488964 4 $(printf '0x%04X' $(( $v & 0xFFFE )))",
+  );
+  assert.equal(
+    formatRiuWriteCommand(
+      { kind: 'WordW1', bank20: 0x2444, offset: 0x59, value: 1, bit: 0 },
+      mtDevmemOpts,
+    ),
+    "v=$(devmem 0x1C488964 4) && devmem 0x1C488964 4 $(printf '0x%04X' $(( ($v & 0xFFFF) | 0x0001 )))",
+  );
+
+  // Script export header reflects MT9219 clkdbg auto-insmod guard
+  const script = formatRiuScript(
+    [{ kind: 'WordW', bank20: 0x2446, offset: 0x05, value: 0x0069, mask: 0x1fff }],
+    'MT9219 Test',
+    mtOpts,
+  );
+  assert.match(script, /MT9219 \/ MT5873/);
+  assert.match(script, /0x1C000000/);
+  assert.match(script, /insmod \/vendor\/lib\/modules\/clk_dbg\.ko/);
+
+  // parseClkdbgReadOutput & parseClkdbgWriteOutputs
+  assert.equal(parseClkdbgReadOutput('readl(0xfa488c14): 0x00000069\r\n'), 0x0069);
+  assert.equal(parseClkdbgReadOutput('parsing error\r\n'), null);
+  assert.deepEqual(
+    parseClkdbgWriteOutputs(
+      'writel(0xfa488964, 0x00000040): 0x0000ffbf\r\nwritel(0xfa488d80, 0x00002000): 0x00002000\r\n',
+    ),
+    [0xffbf, 0x2000],
+  );
+
+  // Exact mediatek-drm-tv.ko panel_reg_dump_show output format
+  const sampleSysfsDump = `
+
+[BANK_REG]:0x2446
+
+ [00]  8000  0000  0000  0100  C000  0069  00C8  8000
+ [08]  0068  00F0  0000  0000  0000  0000  0000  0000
+ [10]  8000  0000  0000  0100  C000  000A  00C8  8000
+ [18]  0010  0100  0000  0000  0000  0000  0000  0000
+ [20]  0000  0000  0000  0000  0000  0000  0000  0000
+ [28]  0000  0000  0000  0000  0000  0000  0000  0000
+ [30]  8000  0000  0000  0100  8000  0020  0001  C000
+ [38]  0020  0001  0000  0000  0000  0000  0000  0000
+ [40]  8000  0000  0000  0100  8000  0008  00C8  C000
+ [48]  0008  00D0  0000  0000  0000  0000  0000  0000
+ [50]  9400  0000  0000  0100  C000  0005  00F0  8000
+ [58]  0005  00C8  0000  0000  0000  0000  0000  0000
+ [60]  1400  800A  0003  0100  8000  0000  00F0  C000
+ [68]  0000  00C8  0000  0000  0000  0000  0000  0000
+ [70]  8000  0000  0000  0100  C000  0040  0001  8000
+ [78]  0123  0001  0000  0000  0000  0000  0000  0000
+`;
+  const sysfsParsed = parsePanelRegDumpOutput(sampleSysfsDump, 0x2446);
+  assert.ok(sysfsParsed);
+  assert.equal(sysfsParsed.bank16, 0x2446);
+  assert.equal(sysfsParsed.rowsParsed, 16);
+  assert.equal(sysfsParsed.words[0x00], 0x8000);
+  assert.equal(sysfsParsed.words[0x05], 0x0069);
+  assert.equal(sysfsParsed.words[0x78], 0x0123);
+
+  // parseBankDumpOutput automatically falls back to panel_reg_dump format
+  const viaUnified = parseBankDumpOutput(sampleSysfsDump, 0x2446);
+  assert.ok(viaUnified);
+  assert.equal(viaUnified.words[0x05], 0x0069);
+
+  // parseDevmemReadOutput parses Toybox 32-bit hex output & ignores echoed commands
+  assert.equal(parseDevmemReadOutput('devmem 0x1C488C14 4\r\n0x00000069\r\n'), 0x0069);
+  assert.equal(parseDevmemReadOutput('0x0000ABCD\n'), 0xabcd);
+  assert.equal(parseDevmemReadOutput('devmem: /dev/mem: Permission denied\n'), null);
+
+  // MT9219 16-bit bankMode GPO commit targets raw 0x2444 / 0x2445
+  const bankMap16 = new Map<string, BankEntry>([
+    ['TCBK4', { name: 'TCBK4', bank16: 0x2444, riuBank20: 0x2444 }],
+    ['TCBK5', { name: 'TCBK5', bank16: 0x2445, riuBank20: 0x2445 }],
+    ['TCBK6', { name: 'TCBK6', bank16: 0x2446, riuBank20: 0x2446 }],
+    ['TCBK8', { name: 'TCBK8', bank16: 0x2448, riuBank20: 0x2448 }],
+  ]);
+  const gpo0Segs = parseRegisterAddress('TCBK6', '0x05[12:0]', bankMap16, DEFAULT_BANK_PREFIX_RULES, {}, '16bit').segments;
+  const gpo16Segs = parseRegisterAddress('TCBK8', '0x00[15:15]', bankMap16, DEFAULT_BANK_PREFIX_RULES, {}, '16bit').segments;
+  assert.deepEqual(
+    inferGpoCommitTarget('GPO0', gpo0Segs, DEFAULT_BANK_PREFIX_RULES, {}, '16bit'),
+    { gpoIndex: 0, riuBank20: 0x2444, offset: 0x59, bit: 0 },
+  );
+  assert.deepEqual(
+    inferGpoCommitTarget('GPO16', gpo16Segs, DEFAULT_BANK_PREFIX_RULES, {}, '16bit'),
+    { gpoIndex: 16, riuBank20: 0x2445, offset: 0x59, bit: 0 },
+  );
 });

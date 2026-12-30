@@ -60,7 +60,7 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
             <button type="button" class="btn btnIcon" id="btnRefreshPorts" title="Refresh COM port list">↻</button>
             <select class="selectCompact baudSelect" id="baudSelect" title="Baud rate"></select>
             <button type="button" class="btn btnConnect" id="btnConnect">Connect</button>
-            <button type="button" class="btn" id="btnProbe" title="Probe board shell and /proc/utopia_mdb/riuinfo">Probe</button>
+            <button type="button" class="btn" id="btnProbe" title="Probe board shell, /proc/utopia_mdb/riuinfo, or MT9219 sysfs panel_reg_dump + /proc/clkdbg (auto-loads clk_dbg.ko)">Probe</button>
             <span class="connStatusText" id="connStatusText"></span>
           </div>
 
@@ -228,7 +228,7 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
 
   el.presetSelect.addEventListener('change', () => {
     const val = el.presetSelect.value;
-    if (val === 'mt9603' || val === 'mt9216') {
+    if (val === 'mt9603' || val === 'mt9219' || val === 'mt9216') {
       store.loadPresetWorkbook(val as BuiltinSocPresetId);
     }
   });
@@ -375,7 +375,7 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
   el.btnQuickSu.addEventListener('click', () => void store.sendManualShellLine('su'));
   el.btnQuickNoreset.addEventListener('click', () => void store.sendManualShellLine('noreset'));
   el.btnQuickPnl.addEventListener('click', () =>
-    void store.sendManualShellLine('cat /proc/utopia_mdb/pnl'),
+    void store.sendStatusCommand(),
   );
   el.btnQuickDmesg.addEventListener('click', () =>
     void store.sendManualShellLine('dmesg | tail -n 30'),
@@ -405,14 +405,28 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
     // Top row badges
     el.presetSelect.value = st.presetId;
     el.fileBadge.textContent = wb.fileName + (wb.wasEncrypted ? ' · RC4' : '');
+    const isMt9219 = st.riuProtocol === 'mt9219-sysfs-devmem';
+    const mtBackend = st.mt9219Config.writeBackend;
     const metaParts = [
       wb.meta.chipFamily || 'TCON',
-      wb.riuBankMode === '16bit' ? 'RIU:16-bit' : 'RIU:20-bit',
+      isMt9219
+        ? `MT9219:sysfs+${mtBackend}`
+        : wb.riuBankMode === '16bit'
+          ? 'RIU:16-bit'
+          : 'RIU:20-bit',
       wb.meta.panelInterface ? `IF:${wb.meta.panelInterface}` : '',
       `${wb.banks.length} Banks`,
       `${wb.itemsById.size} Regs`,
     ].filter(Boolean);
     el.metaBadge.textContent = metaParts.join(' · ');
+
+    el.btnQuickPnl.textContent = isMt9219 ? 'cat tcon/mod' : 'cat pnl';
+    el.btnQuickPnl.title = isMt9219
+      ? 'Print MT9219 sysfs tcon_status, panel_mod_status, and tg_param'
+      : 'Print live LPLL / SSC / HTotal / VTotal / Swing summary (/proc/utopia_mdb/pnl)';
+    el.consoleInput.placeholder = isMt9219
+      ? 'Enter any MT9219 shell command (e.g. echo "reg_read 0x1C488C14" > /proc/clkdbg && cat /proc/clkdbg or echo 0x2446 > .../panel_reg_dump; cat ...)...'
+      : 'Enter any board shell command (e.g. echo Dump,0x12446 > /proc/utopia_mdb/riuinfo; dmesg | tail -n 25) and press Enter...';
 
     el.btnSaveFile.textContent = modCount > 0 ? `Lossless Save (${modCount})` : 'Lossless Save';
     el.btnSaveFile.classList.toggle('btnDirty', modCount > 0);
@@ -662,6 +676,20 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
       hdrRight.appendChild(btnCmdLatch);
     }
 
+    const pageWritable = store.getActivePageWritableItems();
+    const pageLabel = st.activeGroup === '__ALL__' ? st.activeSheet : st.activeGroup;
+    const btnWritePage = document.createElement('button');
+    btnWritePage.type = 'button';
+    btnWritePage.className = 'btn btnTiny btnAccent';
+    btnWritePage.textContent =
+      st.activeGroup === '__ALL__'
+        ? `Write Sheet → HW (${pageWritable.length})`
+        : `Write Page → HW (${pageWritable.length})`;
+    btnWritePage.title = `One-click replace HW with all ${pageWritable.length} writable registers in "${pageLabel}" (coalesced by RIU word${st.autoGpoCommit && gposInView.size > 0 ? ' + atomic GPO VSync latch' : ''})`;
+    btnWritePage.disabled = !st.connected || pageWritable.length === 0;
+    btnWritePage.addEventListener('click', () => void store.writeActivePageToHardware());
+    hdrRight.appendChild(btnWritePage);
+
     if (gposInView.size > 0) {
       const btnLatch = document.createElement('button');
       btnLatch.type = 'button';
@@ -698,12 +726,13 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
 
     // Detail Footer for selected item
     const sel = st.selectedItemId ? wb.itemsById.get(st.selectedItemId) : visibleItems[0];
+    const fmtOpts = store.getRiuFormatOptions();
     if (sel) {
       const previewCmds =
         sel.addressable && sel.currentValue !== null
           ? store
               .resolveCommandsForItem(sel, sel.currentValue)
-              .map((c) => formatRiuWriteCommand(c))
+              .map((c) => formatRiuWriteCommand(c, fmtOpts))
               .join(' ; ')
           : sel.unresolvedReason || 'Not directly addressable';
 
@@ -716,7 +745,7 @@ export function mountAppShell(root: HTMLElement, store: DebuggerStore): void {
         <div class="detailCmdLine"><code>${escapeHtml(previewCmds)}</code></div>
       `;
     } else {
-      el.detailFooter.innerHTML = '<div class="detailTop">Select any register to inspect bitfield details and riuinfo command preview</div>';
+      el.detailFooter.innerHTML = '<div class="detailTop">Select any register to inspect bitfield details and RIU command preview</div>';
     }
 
     // Console drawer (explicit height prevents flexbox auto-growth from crushing parameter pane!)
